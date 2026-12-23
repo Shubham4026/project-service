@@ -101,10 +101,6 @@ module.exports = function (app) {
 						count: result.count,
 					})
 				}
-
-				console.log('-------------------Response log starts here-------------------')
-				console.log(JSON.stringify(result))
-				console.log('-------------------Response log ends here-------------------')
 			} catch (error) {
 				res.status(error.status ? error.status : HTTP_STATUS_CODE.bad_request.status).json({
 					status: error.status ? error.status : HTTP_STATUS_CODE.bad_request.status,

@@ -6,8 +6,11 @@ WORKDIR /opt/projects
 #Copy package.json file
 COPY ./package.json /opt/projects/package.json
 
+#Build tools in case a canvas prebuilt binary is unavailable for musl
+RUN apk add --no-cache build-base g++ pkgconfig python3 cairo-dev pango-dev jpeg-dev giflib-dev librsvg-dev
+
 #Install node packages
-RUN npm install
+RUN npm install --legacy-peer-deps --no-audit --no-fund
 RUN npm install -g nodemon@2.0.20
 
 #Copy all files 

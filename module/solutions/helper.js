@@ -332,7 +332,9 @@ module.exports = class SolutionsHelper {
 					{
 						externalId: solutionData.programExternalId,
 					},
-					['name', 'description', 'scope', 'endDate', 'startDate']
+					['name', 'description', 'scope', 'endDate', 'startDate'],
+					'none',
+					{ createdAt: -1 } // newest program for this externalId; re-uploads used to land on the oldest, expired one
 				)
 
 				if (!programData.length > 0) {
