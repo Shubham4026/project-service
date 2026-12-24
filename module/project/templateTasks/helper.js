@@ -797,10 +797,12 @@ module.exports = class ProjectTemplateTasksHelper {
 	 * @param {String} projectTemplateId - project template id.
 	 * @param {String} userId - user logged in id.
 	 * @param {String} projectIds - project ids.
+	 * @param {Function} [onProjectDone] - called as (projectId, savedProject) after each project; savedProject is
+	 * undefined when the project already had every task and was not saved.
 	 * @returns {Object} Bulk create project template tasks.
 	 */
 
-	static async bulkCreateJson(tasks, projectTemplateId, userId, projectIds = []) {
+	static async bulkCreateJson(tasks, projectTemplateId, userId, projectIds = [], onProjectDone = async () => {}) {
 		return new Promise(async (resolve, reject) => {
 			try {
 				// Get template document
@@ -828,67 +830,91 @@ module.exports = class ProjectTemplateTasksHelper {
 				// First pass: Create all tasks and collect their data
 				const createdTasks = new Map() // Map to store created tasks by externalId
 				const parentChildMap = new Map() // Map to store parent-child relationships
-				const updatedParentTasks = new Set() // Set to track updated parent tasks
+				const retriedTasks = new Map() // Tasks created by an earlier, interrupted request: externalId -> result entry
 
 				for (const task of tasks) {
 					try {
 						// Check if task already exists
 						const existingTask = await projectTemplateTaskQueries.taskDocuments(
 							{ externalId: task.externalId },
-							['_id', 'externalId']
+							[
+								'_id',
+								'externalId',
+								'name',
+								'type',
+								'projectTemplateId',
+								'isDeleted',
+								'learningResources',
+								'metaInformation',
+								'solutionDetails',
+							]
 						)
 
+						let retriedTask
 						if (existingTask.length > 0) {
-							results.push({
+							const result = {
 								externalId: task.externalId,
 								STATUS: 'Error',
 								message: 'Task with this externalId already exists',
-							})
-							continue
+							}
+							results.push(result)
+
+							// Same task in the same template means the request is being retried: carry on with the
+							// existing task, so projects missed by an interrupted request get it
+							retriedTask = existingTask.find((existing) =>
+								_isSameTemplateTask(existing, task, projectTemplateId)
+							)
+							if (!retriedTask || createdTasks.has(task.externalId)) continue
+							retriedTasks.set(task.externalId, { result, projectsUpdated: 0 })
 						}
+						const taskDetails = retriedTask || task
 
 						// Create new task
-						let newTask = await projectTemplateTaskQueries.createTemplateTask({
-							...task,
-							projectTemplateId,
-							projectTemplateExternalId: template[0].externalId,
-							createdBy: userId,
-							status: CONSTANTS.common.ACTIVE,
-							taskSequence: [], // Initialize empty sequence for all tasks
-							hasAParentTask: task.metaInformation.hasAParentTask,
-							hasSubTasks: false,
-							children: [],
-							metaInformation: task.metaInformation,
-							createdAt: new Date(),
-							updatedAt: new Date(),
-						})
+						let newTask =
+							retriedTask ||
+							(await projectTemplateTaskQueries.createTemplateTask({
+								...task,
+								projectTemplateId,
+								projectTemplateExternalId: template[0].externalId,
+								createdBy: userId,
+								status: CONSTANTS.common.ACTIVE,
+								taskSequence: [], // Initialize empty sequence for all tasks
+								hasAParentTask: task.metaInformation.hasAParentTask,
+								hasSubTasks: false,
+								children: [],
+								metaInformation: task.metaInformation,
+								createdAt: new Date(),
+								updatedAt: new Date(),
+							}))
 
 						if (newTask._id) {
-							results.push({
-								externalId: newTask.externalId,
-								_id: newTask._id,
-								STATUS: 'Success',
-							})
+							if (!retriedTask) {
+								results.push({
+									externalId: newTask.externalId,
+									_id: newTask._id,
+									STATUS: 'Success',
+								})
+							}
 							newTaskExternalIds.push(String(newTask.externalId))
 
 							// Store created task data
 							createdTasks.set(task.externalId, {
 								_id: newTask._id,
 								externalId: task.externalId,
-								name: task.name,
-								type: task.type,
+								name: taskDetails.name,
+								type: taskDetails.type,
 								status: 'notStarted',
 								isDeleted: false,
 								isDeletable: true,
 								children: [],
 								visibleIf: [],
 								hasSubTasks: false,
-								learningResources: task.learningResources || [],
+								learningResources: taskDetails.learningResources || [],
 								deleted: false,
-								metaInformation: task.metaInformation,
+								metaInformation: taskDetails.metaInformation || task.metaInformation,
 								updatedAt: new Date(),
 								createdAt: new Date(),
-								solutionDetails: task.solutionDetails || {
+								solutionDetails: taskDetails.solutionDetails || {
 									solutionType: '',
 									solutionId: '',
 									solutionSubType: '',
@@ -933,121 +959,12 @@ module.exports = class ProjectTemplateTasksHelper {
 					}
 				}
 
-				// Update all projects with the new tasks
-				const projectUpdates = []
-				for (const projectId of projectIds) {
-					try {
-						// Get current project document
-						const projectDoc = await projectQueries.projectDocument({ _id: projectId }, [
-							'tasks',
-							'taskSequence',
-							'taskReport',
-						])
-
-						if (!projectDoc || !projectDoc.length) {
-							projectUpdates.push({
-								projectId,
-								status: 'error',
-								error: 'Project not found',
-							})
-							continue
-						}
-
-						const currentTasks = projectDoc[0].tasks || []
-						const currentTaskSequence = projectDoc[0].taskSequence || []
-						const currentTaskReport = projectDoc[0].taskReport || { total: 0, notStarted: 0 }
-
-						// First, add all parent tasks
-						for (const [externalId, taskData] of createdTasks.entries()) {
-							if (taskData.metaInformation.hasAParentTask === 'NO') {
-								if (!currentTasks.some((t) => t.externalId === externalId)) {
-									currentTasks.push({
-										...taskData,
-										children: [], // Initialize empty children array for parent tasks
-									})
-								}
-							}
-						}
-
-						// Then, add all child tasks under their respective parents
-						for (const [externalId, taskData] of createdTasks.entries()) {
-							if (
-								taskData.metaInformation.hasAParentTask === 'YES' &&
-								taskData.metaInformation.parentTaskId
-							) {
-								const parentTask = currentTasks.find(
-									(t) => t.externalId === taskData.metaInformation.parentTaskId
-								)
-								if (parentTask) {
-									// Add child task to parent's children array
-									if (!parentTask.children) {
-										parentTask.children = []
-									}
-									if (!parentTask.children.some((child) => child.externalId === externalId)) {
-										parentTask.children.push(taskData)
-									}
-									parentTask.hasSubTasks = true
-								} else {
-									// If parent not found, add as standalone task
-									if (!currentTasks.some((t) => t.externalId === externalId)) {
-										currentTasks.push(taskData)
-									}
-								}
-							}
-						}
-
-						// Update task sequence
-						const newTaskSequence = [...new Set([...currentTaskSequence, ...newTaskExternalIds])]
-
-						// Update task report
-						const updatedTaskReport = {
-							total: currentTasks.length,
-							notStarted: currentTasks.filter((task) => task.status === 'notStarted').length,
-						}
-
-						// Update project document
-						await projectQueries.findOneAndUpdate(
-							{ _id: projectId },
-							{
-								$set: {
-									tasks: currentTasks,
-									taskSequence: newTaskSequence,
-									taskReport: updatedTaskReport,
-									projectTemplateId: projectTemplateId,
-									updatedAt: new Date(),
-								},
-							},
-							{ new: true }
-						)
-
-						projectUpdates.push({
-							projectId,
-							status: 'success',
-						})
-					} catch (error) {
-						projectUpdates.push({
-							projectId,
-							status: 'error',
-							error: error.message,
-						})
-					}
-				}
-
-				// Update template's taskSequence
-				if (newTaskExternalIds.length > 0) {
-					const currentSequence = template[0].taskSequence || []
-					let updatedSequence = [...currentSequence]
-
-					// Add parent task's externalId to sequence if it exists
-					for (const [parentId, childIds] of parentChildMap.entries()) {
-						if (!updatedSequence.includes(parentId)) {
-							updatedSequence.push(parentId)
-						}
-					}
-
+				// Update template's taskSequence with parent tasks. $addToSet, because writing back the whole list read
+				// above would bring back the ids of tasks deleted meanwhile
+				if (parentChildMap.size > 0) {
 					await projectTemplateQueries.findOneAndUpdate(
 						{ _id: projectTemplateId },
-						{ $set: { taskSequence: updatedSequence } }
+						{ $addToSet: { taskSequence: { $each: [...parentChildMap.keys()] } } }
 					)
 				}
 
@@ -1068,6 +985,139 @@ module.exports = class ProjectTemplateTasksHelper {
 							{ $set: { taskSequence: updatedSequence } }
 						)
 					}
+				}
+
+				// Update all projects with the new tasks
+				const updateProject = async (projectId) => {
+					try {
+						// Get current project document
+						const projectDoc = await projectQueries.projectDocument({ _id: projectId }, [
+							'tasks',
+							'taskSequence',
+							'taskReport',
+						])
+
+						if (!projectDoc || !projectDoc.length) {
+							return {
+								projectId,
+								status: 'error',
+								error: 'Project not found',
+							}
+						}
+
+						const savedTasks = projectDoc[0].tasks || []
+						// Some projects have null tasks (template listed a deleted task); skip them, saving also cleans them up
+						const currentTasks = savedTasks.filter(Boolean)
+						const currentTaskSequence = projectDoc[0].taskSequence || []
+						const addedTaskIds = []
+
+						// First, add all parent tasks
+						for (const [externalId, taskData] of createdTasks.entries()) {
+							if (taskData.metaInformation.hasAParentTask === 'NO') {
+								if (!currentTasks.some((t) => t.externalId === externalId)) {
+									currentTasks.push({
+										...taskData,
+										children: [], // Initialize empty children array for parent tasks
+									})
+									addedTaskIds.push(externalId)
+								}
+							}
+						}
+
+						// Then, add all child tasks under their respective parents
+						for (const [externalId, taskData] of createdTasks.entries()) {
+							if (
+								taskData.metaInformation.hasAParentTask === 'YES' &&
+								taskData.metaInformation.parentTaskId
+							) {
+								const parentTask = currentTasks.find(
+									(t) => t.externalId === taskData.metaInformation.parentTaskId
+								)
+								if (parentTask) {
+									// Add child task to parent's children array
+									if (!parentTask.children) {
+										parentTask.children = []
+									}
+									if (!parentTask.children.some((child) => child?.externalId === externalId)) {
+										// Copy, as projects are updated in parallel and must not share task objects
+										parentTask.children.push({ ...taskData, children: [] })
+										addedTaskIds.push(externalId)
+									}
+									parentTask.hasSubTasks = true
+								} else {
+									// If parent not found, add as standalone task
+									if (!currentTasks.some((t) => t.externalId === externalId)) {
+										currentTasks.push({ ...taskData, children: [] })
+										addedTaskIds.push(externalId)
+									}
+								}
+							}
+						}
+
+						// Update task sequence
+						const newTaskSequence = [...new Set([...currentTaskSequence, ...newTaskExternalIds])]
+
+						// Nothing to change (task already there): do not rewrite the learner's project
+						if (
+							!addedTaskIds.length &&
+							currentTasks.length === savedTasks.length &&
+							newTaskSequence.length === currentTaskSequence.length
+						) {
+							await onProjectDone(projectId)
+							return { projectId, status: 'success' }
+						}
+
+						// Update task report
+						const updatedTaskReport = {
+							total: currentTasks.length,
+							notStarted: currentTasks.filter((task) => task.status === 'notStarted').length,
+						}
+
+						// Update project document
+						const savedProject = await projectQueries.findOneAndUpdate(
+							{ _id: projectId },
+							{
+								$set: {
+									tasks: currentTasks,
+									taskSequence: newTaskSequence,
+									taskReport: updatedTaskReport,
+									projectTemplateId: projectTemplateId,
+									updatedAt: new Date(),
+								},
+							},
+							{ new: true }
+						)
+						addedTaskIds.forEach((externalId) => {
+							if (retriedTasks.has(externalId)) retriedTasks.get(externalId).projectsUpdated++
+						})
+
+						await onProjectDone(projectId, savedProject)
+						return { projectId, status: 'success' }
+					} catch (error) {
+						return {
+							projectId,
+							status: 'error',
+							error: error.message,
+						}
+					}
+				}
+
+				// 5 projects at a time (mongoose 5 default pool size), each worker takes the next one from the queue
+				const projectUpdates = []
+				const queue = projectIds.entries()
+				await Promise.all(
+					Array.from({ length: 5 }, async () => {
+						for (const [index, projectId] of queue) {
+							projectUpdates[index] = await updateProject(projectId)
+						}
+					})
+				)
+
+				for (const [externalId, { result, projectsUpdated }] of retriedTasks) {
+					if (!projectsUpdated) continue
+					result._id = createdTasks.get(externalId)._id
+					result.STATUS = 'Success'
+					result.message = `Task already existed, added to ${projectsUpdated} projects that did not have it`
 				}
 
 				return resolve({
@@ -1229,6 +1279,24 @@ module.exports = class ProjectTemplateTasksHelper {
 			}
 		})
 	}
+}
+
+/**
+ * Check if an existing template task is the one a bulk create request is asking for.
+ * @method
+ * @name _isSameTemplateTask
+ * @param {Object} existing - template task from the db.
+ * @param {Object} task - requested task.
+ * @param {String} projectTemplateId - project template id.
+ * @returns {Boolean}
+ */
+function _isSameTemplateTask(existing, task, projectTemplateId) {
+	return (
+		!existing.isDeleted &&
+		String(existing.projectTemplateId) === String(projectTemplateId) &&
+		existing.name === task.name &&
+		(existing.metaInformation?.parentTaskId || '') === (task.metaInformation.parentTaskId || '')
+	)
 }
 
 /**
