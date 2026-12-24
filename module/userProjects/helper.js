@@ -1686,7 +1686,8 @@ module.exports = class UserProjectsHelper {
 				if (projectTemplateData[0].tasks && projectTemplateData[0].tasks.length > 0) {
 					const tasksAndSubTasks = await projectTemplatesHelper.tasksAndSubTasks(projectTemplateData[0]._id)
 
-					if (tasksAndSubTasks.length > 0) {
+					// Also run for an empty list, else result.tasks would keep the template's raw task ids
+					if (tasksAndSubTasks) {
 						result.tasks = _projectTask(tasksAndSubTasks)
 						result?.tasks?.forEach((task) => {
 							if (

@@ -27,12 +27,15 @@ const projectTaskUpdateTopic =
 const pushProjectToKafka = function (message) {
 	return new Promise(async (resolve, reject) => {
 		try {
-			let kafkaPushStatus = await pushMessageToKafka([
-				{
-					topic: projectSubmissionTopic,
-					messages: JSON.stringify(message),
-				},
-			])
+			let kafkaPushStatus = await pushMessageToKafka(
+				[
+					{
+						topic: projectSubmissionTopic,
+						messages: JSON.stringify(message),
+					},
+				],
+				message?._id
+			)
 
 			return resolve(kafkaPushStatus)
 		} catch (error) {
@@ -51,12 +54,15 @@ const pushProjectToKafka = function (message) {
 const pushProjectTaskUpdateToKafka = function (message) {
 	return new Promise(async (resolve, reject) => {
 		try {
-			let kafkaPushStatus = await pushMessageToKafka([
-				{
-					topic: projectTaskUpdateTopic,
-					messages: JSON.stringify(message),
-				},
-			])
+			let kafkaPushStatus = await pushMessageToKafka(
+				[
+					{
+						topic: projectTaskUpdateTopic,
+						messages: JSON.stringify(message),
+					},
+				],
+				message?._id
+			)
 
 			return resolve(kafkaPushStatus)
 		} catch (error) {
@@ -70,9 +76,10 @@ const pushProjectTaskUpdateToKafka = function (message) {
  * @function
  * @name pushMessageToKafka
  * @param {Object} payload - Payload data.
+ * @param {String} projectId - Project id, used only for logging.
  */
 
-const pushMessageToKafka = function (payload) {
+const pushMessageToKafka = function (payload, projectId) {
 	return new Promise((resolve, reject) => {
 		if (kafkaCommunicationsOnOff != 'ON') {
 			throw reject('Kafka configuration is not done')
@@ -80,7 +87,7 @@ const pushMessageToKafka = function (payload) {
 
 		console.log('-------Kafka producer log starts here------------------')
 		console.log('Topic Name: ', payload[0].topic)
-		console.log('Message: ', JSON.stringify(payload))
+		console.log('Project Id: ', String(projectId))
 		console.log('-------Kafka producer log ends here------------------')
 
 		kafkaClient.kafkaProducer.send(payload, (err, data) => {

@@ -86,28 +86,6 @@ function removeTaskFromTree(tasks, targetExternalId) {
 	return false
 }
 
-// Helper function to upsert a task (and its children) into a tasks array by externalId
-function upsertTaskInTree(tasks, newTask) {
-	const idx = tasks.findIndex((t) => t.externalId === newTask.externalId)
-	if (idx !== -1) {
-		// Merge/update the existing task (shallow merge)
-		for (const key of Object.keys(newTask)) {
-			if (key === 'children' && Array.isArray(newTask.children)) {
-				// Recursively upsert children
-				if (!Array.isArray(tasks[idx].children)) tasks[idx].children = []
-				for (const child of newTask.children) {
-					upsertTaskInTree(tasks[idx].children, child)
-				}
-			} else {
-				tasks[idx][key] = newTask[key]
-			}
-		}
-	} else {
-		// Add as new
-		tasks.push(newTask)
-	}
-}
-
 module.exports = class ProjectTemplateTasks extends Abstract {
 	/**
 	 * @apiDefine errorBody
@@ -384,21 +362,22 @@ module.exports = class ProjectTemplateTasks extends Abstract {
 				// 6. Create tasks and update projects in one go
 				const projectIds = projects.map((project) => project._id)
 
-				// Upsert tasks into each project's tasks array
-				for (const project of projects) {
-					if (!Array.isArray(project.tasks)) project.tasks = []
-					for (const task of processedTasks) {
-						upsertTaskInTree(project.tasks, task)
+				// Push each project to Kafka as soon as it is updated; continue even if it fails
+				const pushToKafka = async (projectId, savedProject) => {
+					try {
+						const project = savedProject || (await projectQueries.projectDocument({ _id: projectId }))[0]
+						if (project) await kafkaProducersHelper.pushProjectTaskUpdateToKafka(project)
+					} catch (kafkaError) {
+						console.error('Error pushing project to Kafka:', kafkaError)
 					}
-					// Save the updated project tasks (if needed, e.g., with projectQueries.findOneAndUpdate)
-					// await projectQueries.findOneAndUpdate({ _id: project._id }, { $set: { tasks: project.tasks, updatedAt: new Date() } });
 				}
 
 				const result = await projectTemplateTasksHelper.bulkCreateJson(
 					processedTasks,
 					projectTemplateId,
 					req.userDetails.userInformation.userId,
-					projectIds
+					projectIds,
+					pushToKafka
 				)
 
 				if (!result || !result.success) {
@@ -406,23 +385,6 @@ module.exports = class ProjectTemplateTasks extends Abstract {
 						status: HTTP_STATUS_CODE.internal_server_error.status,
 						message: result.message || 'Failed to create project template tasks',
 					})
-				}
-
-				// Push updated projects to Kafka
-				for (const project of projects) {
-					try {
-						const updatedProject = await projectQueries.projectDocument({ _id: project._id })
-						if (updatedProject && updatedProject.length > 0) {
-							await kafkaProducersHelper.pushProjectTaskUpdateToKafka(updatedProject[0])
-							console.log(
-								'<---------Project task update sent to Kafka for project:----------> ',
-								project._id
-							)
-						}
-					} catch (kafkaError) {
-						console.error('Error pushing project to Kafka:', kafkaError)
-						// Continue even if Kafka push fails
-					}
 				}
 
 				// 7. Return results
@@ -520,67 +482,60 @@ module.exports = class ProjectTemplateTasks extends Abstract {
 					})
 				}
 
-				// 2. Process each project
-				const updatedProjects = []
-				for (const project of projects) {
-					const projectId = project._id
-					const projectTemplateId = project.projectTemplateId
+				// 2. Update the template task(s) once. The lookup ignores projectTemplateId, so repeating it per project
+				// only re-ran the same queries/writes (~6 DB calls x every project).
+				const taskUpdates = Array.isArray(transformedUpdateData?.tasks)
+					? transformedUpdateData.tasks.map((t) => ({ externalId: t.externalId, data: t }))
+					: externalId && transformedUpdateData
+					? [{ externalId, data: transformedUpdateData }]
+					: []
+				for (const { externalId: taskExternalId, data } of taskUpdates) {
+					const templateTasks = await projectTemplateTasksHelper.getTasksByExternalIdAndTemplateId(
+						taskExternalId,
+						projects[0].projectTemplateId
+					)
+					if (templateTasks && templateTasks.length) {
+						await projectTemplateTasksHelper.update(templateTasks[0]._id, data, userId)
+					}
+				}
+
+				// 3. Update each project, a few at a time (was strictly one-by-one)
+				const processProject = async (project) => {
 					const projectTasks = project.tasks || []
 					const updatedTaskIds = []
+					for (const { externalId: taskExternalId, data } of taskUpdates) {
+						if (updateTaskInTree(projectTasks, taskExternalId, data)) updatedTaskIds.push(taskExternalId)
+					}
+					if (!updatedTaskIds.length) return null
 
-					// If tasks array is present in updateData, update each
-					if (Array.isArray(transformedUpdateData.tasks)) {
-						for (const taskData of transformedUpdateData.tasks) {
-							// Get the template task
-							const templateTasks = await projectTemplateTasksHelper.getTasksByExternalIdAndTemplateId(
-								taskData.externalId,
-								projectTemplateId
-							)
-							if (templateTasks && templateTasks.length) {
-								await projectTemplateTasksHelper.update(templateTasks[0]._id, taskData, userId)
-							}
-							const updated = updateTaskInTree(projectTasks, taskData.externalId, taskData)
-							if (updated) updatedTaskIds.push(taskData.externalId)
+					const updatedProject = await projectQueries.findOneAndUpdate(
+						{ _id: project._id },
+						{ $set: { tasks: projectTasks, updatedAt: new Date() } },
+						{ new: true }
+					)
+
+					// Push updated project to Kafka; continue even if it fails
+					try {
+						if (updatedProject && updatedProject._id) {
+							await kafkaProducersHelper.pushProjectTaskUpdateToKafka(updatedProject)
 						}
-					} else if (externalId) {
-						// Fallback: update single task by externalId and updateData
-						const templateTasks = await projectTemplateTasksHelper.getTasksByExternalIdAndTemplateId(
-							externalId,
-							projectTemplateId
-						)
-						if (templateTasks && templateTasks.length) {
-							await projectTemplateTasksHelper.update(templateTasks[0]._id, transformedUpdateData, userId)
-						}
-						const updated = updateTaskInTree(projectTasks, externalId, transformedUpdateData)
-						if (updated) updatedTaskIds.push(externalId)
+					} catch (kafkaError) {
+						console.error('Error pushing project to Kafka:', kafkaError)
 					}
 
-					if (updatedTaskIds.length > 0) {
-						const updatedProject = await projectQueries.findOneAndUpdate(
-							{ _id: projectId },
-							{ $set: { tasks: projectTasks, updatedAt: new Date() } },
-							{ new: true }
-						)
-						updatedProjects.push({
-							projectId: projectId,
-							projectTemplateId: projectTemplateId,
-							updatedTaskIds: updatedTaskIds,
-						})
-
-						// Push updated project to Kafka
-						try {
-							if (updatedProject && updatedProject._id) {
-								await kafkaProducersHelper.pushProjectTaskUpdateToKafka(updatedProject)
-								console.log(
-									'<---------Project task update sent to Kafka for project:----------> ',
-									projectId
-								)
-							}
-						} catch (kafkaError) {
-							console.error('Error pushing project to Kafka:', kafkaError)
-							// Continue even if Kafka push fails
-						}
+					return {
+						projectId: project._id,
+						projectTemplateId: project.projectTemplateId,
+						updatedTaskIds: updatedTaskIds,
 					}
+				}
+
+				// shortcut: fixed batch of 5 (mongoose 5 default pool), tune if the pool size changes
+				const CONCURRENCY = 5
+				const updatedProjects = []
+				for (let i = 0; i < projects.length; i += CONCURRENCY) {
+					const results = await Promise.all(projects.slice(i, i + CONCURRENCY).map(processProject))
+					updatedProjects.push(...results.filter(Boolean))
 				}
 
 				if (!updatedProjects.length) {

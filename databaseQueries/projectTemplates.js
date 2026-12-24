@@ -160,7 +160,10 @@ module.exports = class ProjectTemplates {
 		return new Promise(async (resolve, reject) => {
 			try {
 				// Find all projects that have this solution ID
-				const projects = await database.models.projects.find({ solutionId: solutionId }).lean()
+				const projects = await database.models.projects
+					.find({ solutionId: solutionId })
+					.select('_id projectTemplateId tasks taskSequence') // only fields callers use; full docs caused OOM
+					.lean()
 
 				if (!projects || projects.length === 0) {
 					return resolve({
